@@ -107,6 +107,7 @@ class PWAsyncCrawler:
         self.visited_lock = asyncio.Lock()
         self._stop_flag = threading.Event()
         self._finished_event = asyncio.Event()
+        self._queue: asyncio.Queue | None = None
         self._worker_resize_queue: asyncio.Queue[int] | None = None
 
     async def _send_ws(self, payload: dict):
@@ -120,6 +121,17 @@ class PWAsyncCrawler:
     def request_stop(self):
         logger.warning("Stop requested")
         self._stop_flag.set()
+        if self._queue:
+            drained = 0
+            while True:
+                try:
+                    self._queue.get_nowait()
+                    self._queue.task_done()
+                    drained += 1
+                except asyncio.QueueEmpty:
+                    break
+            if drained:
+                logger.warning("Pending crawler queue cleared: %s items", drained)
 
     async def update_settings(self, data: dict):
         old_workers = self.max_workers
@@ -191,6 +203,7 @@ class PWAsyncCrawler:
         )
 
         q = asyncio.Queue()
+        self._queue = q
         await q.put((start_norm, 0))
         async with self.visited_lock:
             self.visited.add(start_norm)
@@ -369,6 +382,7 @@ class PWAsyncCrawler:
             })
             self._finished_event.set()
             logger.info("Crawler finished!")
+            self._queue = None
             self._worker_resize_queue = None
 
     async def run(self):
@@ -433,10 +447,12 @@ async def ws_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         logger.warning("WebSocket disconnected; emergency crawler stop requested")
         if current_crawler:
+            current_crawler.ws = None
             current_crawler.request_stop()
     except Exception as e:
         logger.error(f"WS error: {e}")
         if current_crawler:
+            current_crawler.ws = None
             current_crawler.request_stop()
 
 
