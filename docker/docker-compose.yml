@@ -1,0 +1,12 @@
+name: "python-crawler"
+services:
+  python:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: python-monitoring
+    restart: unless-stopped
+    ports:
+      - 8000:8000
+    volumes:
+      - ../src:/app
