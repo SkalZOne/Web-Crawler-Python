@@ -102,7 +102,7 @@
         ><input type="checkbox" id="same_domain" checked /> Только этот домен (не будет переходить на ссылки других доменов)</label
       >
       <label
-        ><input type="checkbox" id="headless" checked /> Скрытый браузер (лучше не выключать)</label
+        ><input type="checkbox" id="headless" checked /> Скрытый браузер (обязательно для Docker без графического сервера)</label
       ><br />
       <button id="start_btn">▶ Начать</button>
       <button id="stop_btn">■ Остановить</button>
@@ -280,6 +280,10 @@
               const tree = buildTree(msg.flat_urls, msg.flat_urls[0] || "");
               renderTree(tree, document.getElementById("tree"));
             }
+          } else if (msg.type === "warning") {
+            log("Warning: " + msg.message);
+          } else if (msg.type === "error") {
+            log("Error: " + msg.message);
           }
         };
 

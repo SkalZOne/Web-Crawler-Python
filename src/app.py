@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import threading
 import re
 from urllib.parse import urlparse, urljoin, urlunparse
@@ -20,8 +21,13 @@ logger = logging.getLogger("crawler")
 
 # -------------------- URL Utilities --------------------
 def normalize_url(url: str, base: str = None, strip_query: bool = False) -> str:
+    url = url.strip()
     if base:
         url = urljoin(base, url)
+    elif url.startswith("//"):
+        url = "http:" + url
+    elif not urlparse(url).scheme:
+        url = "http://" + url
     parsed = urlparse(url)
     scheme = (parsed.scheme or "http").lower()
     netloc = parsed.netloc.lower()
@@ -87,11 +93,11 @@ class PWAsyncCrawler:
         ws: WebSocket | None = None,
     ):
         self.start_url = start_url.rstrip("/")
-        self.max_workers = max_workers
+        self.max_workers = max(1, max_workers)
         self.max_depth = max_depth
-        self.max_pages = max_pages
-        self.timeout = timeout
-        self.delay = delay
+        self.max_pages = max_pages if max_pages and max_pages > 0 else None
+        self.timeout = max(1, timeout)
+        self.delay = max(0.0, delay)
         self.strip_query = strip_query
         self.same_domain_only = same_domain_only
         self.headless = headless
@@ -101,6 +107,14 @@ class PWAsyncCrawler:
         self.visited_lock = asyncio.Lock()
         self._stop_flag = threading.Event()
         self._finished_event = asyncio.Event()
+
+    async def _send_ws(self, payload: dict):
+        if not self.ws:
+            return
+        try:
+            await self.ws.send_json(payload)
+        except Exception as e:
+            logger.warning(f"Failed to send WS message: {e}")
 
     def request_stop(self):
         logger.warning("Stop requested")
@@ -127,6 +141,17 @@ class PWAsyncCrawler:
     async def _crawl_async(self):
         start_norm = normalize_url(self.start_url, strip_query=self.strip_query)
         start_domain = strip_www(urlparse(start_norm).netloc)
+        logger.info(
+            "Crawler started: url=%s workers=%s depth=%s max_pages=%s timeout=%s delay=%s same_domain=%s headless=%s",
+            start_norm,
+            self.max_workers,
+            self.max_depth,
+            self.max_pages,
+            self.timeout,
+            self.delay,
+            self.same_domain_only,
+            self.headless,
+        )
 
         q = asyncio.Queue()
         await q.put((start_norm, 0))
@@ -136,8 +161,17 @@ class PWAsyncCrawler:
         sem = asyncio.Semaphore(self.max_workers)
 
         async with async_playwright() as p:
+            browser_headless = self.headless
+            if not browser_headless and not os.environ.get("DISPLAY"):
+                browser_headless = True
+                logger.warning("Headed browser requested without DISPLAY; falling back to headless mode")
+                await self._send_ws({
+                    "type": "warning",
+                    "message": "Headed browser is unavailable in this environment. Using headless mode.",
+                })
+
             browser = await p.chromium.launch(
-                headless=self.headless,
+                headless=browser_headless,
                 args=[
                     "--disable-dev-shm-usage",
                     "--no-sandbox",
@@ -195,59 +229,70 @@ class PWAsyncCrawler:
                             continue
 
                     url, depth = item
-                    if self._stop_flag.is_set():
-                        q.task_done()
-                        continue
+                    try:
+                        if self._stop_flag.is_set():
+                            continue
 
-                    async with sem:
-                        page = await context.new_page()
-                        try:
+                        async with sem:
+                            page = await context.new_page()
                             try:
-                                await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-                                await page.wait_for_load_state("networkidle", timeout=self.timeout * 1000)
-                                links = await self._gather_links(page, url)
-                            except asyncio.TimeoutError:
-                                logger.warning(f"HARD TIMEOUT on {url}")
-                                links = set()
-                            except Exception as e:
-                                logger.error(f"Load error {url}: {e}")
-                                links = set()
-                        finally:
-                            await page.close()
+                                try:
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+                                    try:
+                                        await page.wait_for_load_state("networkidle", timeout=self.timeout * 1000)
+                                    except Exception as e:
+                                        logger.warning(f"Network idle timeout on {url}: {e}")
+                                    links = await self._gather_links(page, url)
+                                except Exception as e:
+                                    logger.error(f"Load error {url}: {e}")
+                                    links = set()
+                            finally:
+                                await page.close()
 
-                    new_links = []
-                    for link in links:
-                        try:
-                            norm = normalize_url(link, base=url, strip_query=self.strip_query)
-                        except Exception:
-                            continue
-                        if not await is_valid(norm):
-                            continue
-                        async with self.visited_lock:
-                            if norm in self.visited:
+                        new_links = []
+                        page_limit_reached = False
+                        for link in links:
+                            try:
+                                norm = normalize_url(link, base=url, strip_query=self.strip_query)
+                            except Exception:
                                 continue
-                            if self.max_pages and len(self.visited) >= self.max_pages:
-                                q.task_done()
-                                return
-                            self.visited.add(norm)
-                            new_links.append(norm)
+                            if not await is_valid(norm):
+                                continue
+                            async with self.visited_lock:
+                                if norm in self.visited:
+                                    continue
+                                if self.max_pages and len(self.visited) >= self.max_pages:
+                                    page_limit_reached = True
+                                    break
+                                self.visited.add(norm)
+                                new_links.append(norm)
 
-                    if self.ws:
-                        await self.ws.send_json({
+                        if self.max_depth is None or depth < self.max_depth:
+                            for nl in new_links:
+                                await q.put((nl, depth + 1))
+
+                        await self._send_ws({
                             "type": "progress",
                             "url": url,
                             "count": len(self.visited),
                             "flat_urls": list(self.visited),
                         })
 
-                    if self.max_depth is None or depth < self.max_depth:
-                        for nl in new_links:
-                            await q.put((nl, depth + 1))
-
-                    logger.info(f"Worker-{worker_id}: {url} | visited={len(self.visited)} | queue={q.qsize()}")
-                    q.task_done()
-                    if self.delay:
-                        await asyncio.sleep(self.delay)
+                        logger.info(
+                            "Worker-%s: %s | depth=%s links=%s new=%s visited=%s queue=%s limit_reached=%s",
+                            worker_id,
+                            url,
+                            depth,
+                            len(links),
+                            len(new_links),
+                            len(self.visited),
+                            q.qsize(),
+                            page_limit_reached,
+                        )
+                        if self.delay:
+                            await asyncio.sleep(self.delay)
+                    finally:
+                        q.task_done()
 
                 await context.close()
 
@@ -260,19 +305,24 @@ class PWAsyncCrawler:
 
             await asyncio.gather(*workers)
             await browser.close()
-            if self.ws:
-                try:
-                    await self.ws.send_json({
-                        "type": "done",
-                        "flat_urls": list(self.visited)
-                    })
-                except Exception as e:
-                    logger.warning(f"Failed to send 'done' WS message: {e}")
+            await self._send_ws({
+                "type": "done",
+                "flat_urls": list(self.visited)
+            })
             self._finished_event.set()
             logger.info("Crawler finished!")
 
     async def run(self):
-        await self._crawl_async()
+        try:
+            await self._crawl_async()
+        except Exception as e:
+            logger.exception("Crawler failed")
+            await self._send_ws({
+                "type": "error",
+                "message": str(e),
+            })
+        finally:
+            self._finished_event.set()
 
     async def wait_finished(self):
         await self._finished_event.wait()
