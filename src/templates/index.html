@@ -128,8 +128,16 @@
         window.open("/export/json", "_blank");
       };
 
+      function formatLogTime(date = new Date()) {
+        return date.toLocaleTimeString("ru-RU", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+      }
+
       function log(msg) {
-        logBuffer.push(msg);
+        logBuffer.push(`[${formatLogTime()}] ${msg}`);
         if (!logTimer) {
           logTimer = setTimeout(() => {
             const l = document.getElementById("log");
