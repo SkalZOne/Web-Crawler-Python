@@ -105,6 +105,7 @@
         ><input type="checkbox" id="headless" checked /> Скрытый браузер (обязательно для Docker без графического сервера)</label
       ><br />
       <button id="start_btn">▶ Начать</button>
+      <button id="apply_btn">Применить настройки</button>
       <button id="stop_btn">■ Остановить</button>
       <button id="export_btn">⬇ Скачать JSON</button>
     </div>
@@ -138,6 +139,19 @@
             logTimer = null;
           }, 200);
         }
+      }
+
+      function getCrawlerSettings() {
+        return {
+          start_url: document.getElementById("start_url").value,
+          max_workers: parseInt(document.getElementById("workers").value),
+          max_depth: parseInt(document.getElementById("max_depth").value),
+          max_pages: parseInt(document.getElementById("max_pages").value),
+          timeout: parseInt(document.getElementById("timeout").value),
+          delay: parseFloat(document.getElementById("delay").value),
+          same_domain_only: document.getElementById("same_domain").checked,
+          headless: document.getElementById("headless").checked,
+        };
       }
 
       // Рекурсивный рендер дерева с <details>
@@ -249,17 +263,7 @@
           ws.send(
             JSON.stringify({
               action: "start",
-              data: {
-                start_url: document.getElementById("start_url").value,
-                max_workers: parseInt(document.getElementById("workers").value),
-                max_depth: parseInt(document.getElementById("max_depth").value),
-                max_pages: parseInt(document.getElementById("max_pages").value),
-                timeout: parseInt(document.getElementById("timeout").value),
-                delay: parseFloat(document.getElementById("delay").value),
-                same_domain_only:
-                  document.getElementById("same_domain").checked,
-                headless: document.getElementById("headless").checked,
-              },
+              data: getCrawlerSettings(),
             })
           );
         };
@@ -284,6 +288,8 @@
             log("Warning: " + msg.message);
           } else if (msg.type === "error") {
             log("Error: " + msg.message);
+          } else if (msg.type === "settings") {
+            log(msg.message);
           }
         };
 
@@ -295,6 +301,20 @@
       document.getElementById("stop_btn").onclick = () => {
         if (ws) ws.send(JSON.stringify({ action: "stop" }));
         log("Stop requested.");
+      };
+
+      document.getElementById("apply_btn").onclick = () => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          log("Crawler is not running.");
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            action: "update_settings",
+            data: getCrawlerSettings(),
+          })
+        );
+        log("Settings update requested.");
       };
     </script>
   </body>

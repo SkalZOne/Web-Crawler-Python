@@ -107,6 +107,7 @@ class PWAsyncCrawler:
         self.visited_lock = asyncio.Lock()
         self._stop_flag = threading.Event()
         self._finished_event = asyncio.Event()
+        self._worker_resize_queue: asyncio.Queue[int] | None = None
 
     async def _send_ws(self, payload: dict):
         if not self.ws:
@@ -119,6 +120,42 @@ class PWAsyncCrawler:
     def request_stop(self):
         logger.warning("Stop requested")
         self._stop_flag.set()
+
+    async def update_settings(self, data: dict):
+        old_workers = self.max_workers
+        self.max_workers = max(1, int(data.get("max_workers", self.max_workers)))
+        self.max_depth = data.get("max_depth", self.max_depth)
+        self.max_pages = data.get("max_pages", self.max_pages)
+        self.max_pages = self.max_pages if self.max_pages and self.max_pages > 0 else None
+        self.timeout = max(1, int(data.get("timeout", self.timeout)))
+        self.delay = max(0.0, float(data.get("delay", self.delay)))
+        self.same_domain_only = bool(data.get("same_domain_only", self.same_domain_only))
+
+        workers_delta = self.max_workers - old_workers
+        if workers_delta and self._worker_resize_queue:
+            await self._worker_resize_queue.put(workers_delta)
+
+        logger.info(
+            "Crawler settings updated: workers=%s depth=%s max_pages=%s timeout=%s delay=%s same_domain=%s",
+            self.max_workers,
+            self.max_depth,
+            self.max_pages,
+            self.timeout,
+            self.delay,
+            self.same_domain_only,
+        )
+        await self._send_ws({
+            "type": "settings",
+            "message": f"Settings updated. Workers: {old_workers} -> {self.max_workers}",
+            "settings": {
+                "max_workers": self.max_workers,
+                "max_depth": self.max_depth,
+                "max_pages": self.max_pages,
+                "timeout": self.timeout,
+                "delay": self.delay,
+                "same_domain_only": self.same_domain_only,
+            },
+        })
 
     async def _gather_links(self, page, base_url: str) -> set[str]:
         js = """
@@ -158,9 +195,8 @@ class PWAsyncCrawler:
         async with self.visited_lock:
             self.visited.add(start_norm)
 
-        sem = asyncio.Semaphore(self.max_workers)
-
         async with async_playwright() as p:
+            self._worker_resize_queue = asyncio.Queue()
             browser_headless = self.headless
             if not browser_headless and not os.environ.get("DISPLAY"):
                 browser_headless = True
@@ -223,31 +259,27 @@ class PWAsyncCrawler:
                             q.task_done()
                             break
                     except asyncio.TimeoutError:
-                        if q.empty():
-                            break
-                        else:
-                            continue
+                        continue
 
                     url, depth = item
                     try:
                         if self._stop_flag.is_set():
                             continue
 
-                        async with sem:
-                            page = await context.new_page()
+                        page = await context.new_page()
+                        try:
                             try:
+                                await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
                                 try:
-                                    await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-                                    try:
-                                        await page.wait_for_load_state("networkidle", timeout=self.timeout * 1000)
-                                    except Exception as e:
-                                        logger.warning(f"Network idle timeout on {url}: {e}")
-                                    links = await self._gather_links(page, url)
+                                    await page.wait_for_load_state("networkidle", timeout=self.timeout * 1000)
                                 except Exception as e:
-                                    logger.error(f"Load error {url}: {e}")
-                                    links = set()
-                            finally:
-                                await page.close()
+                                    logger.warning(f"Network idle timeout on {url}: {e}")
+                                links = await self._gather_links(page, url)
+                            except Exception as e:
+                                logger.error(f"Load error {url}: {e}")
+                                links = set()
+                        finally:
+                            await page.close()
 
                         new_links = []
                         page_limit_reached = False
@@ -296,8 +328,34 @@ class PWAsyncCrawler:
 
                 await context.close()
 
-            workers = [asyncio.create_task(worker(i)) for i in range(self.max_workers)]
+            workers: list[asyncio.Task] = []
+            next_worker_id = 0
+
+            async def add_workers(count: int):
+                nonlocal next_worker_id
+                for _ in range(count):
+                    worker_id = next_worker_id
+                    next_worker_id += 1
+                    workers.append(asyncio.create_task(worker(worker_id)))
+                logger.info("Worker pool increased by %s, total created=%s", count, len(workers))
+
+            async def resize_workers():
+                while True:
+                    delta = await self._worker_resize_queue.get()
+                    if delta == 0:
+                        break
+                    if delta > 0:
+                        await add_workers(delta)
+                    else:
+                        for _ in range(abs(delta)):
+                            await q.put(None)
+                        logger.info("Worker pool decrease requested by %s", abs(delta))
+
+            await add_workers(self.max_workers)
+            resize_task = asyncio.create_task(resize_workers())
             await q.join()
+            await self._worker_resize_queue.put(0)
+            await resize_task
 
             # Оповещаем всех воркеров об окончании
             for _ in workers:
@@ -311,6 +369,7 @@ class PWAsyncCrawler:
             })
             self._finished_event.set()
             logger.info("Crawler finished!")
+            self._worker_resize_queue = None
 
     async def run(self):
         try:
@@ -367,6 +426,9 @@ async def ws_endpoint(ws: WebSocket):
 
             elif msg["action"] == "stop" and current_crawler:
                 current_crawler.request_stop()
+
+            elif msg["action"] == "update_settings" and current_crawler:
+                await current_crawler.update_settings(msg["data"])
 
     except Exception as e:
         logger.error(f"WS error: {e}")
