@@ -311,6 +311,13 @@
         log("Stop requested.");
       };
 
+      window.addEventListener("beforeunload", () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ action: "stop" }));
+          ws.close();
+        }
+      });
+
       document.getElementById("apply_btn").onclick = () => {
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           log("Crawler is not running.");

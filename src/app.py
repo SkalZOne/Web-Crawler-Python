@@ -5,7 +5,7 @@ import threading
 import re
 from urllib.parse import urlparse, urljoin, urlunparse
 
-from fastapi import FastAPI, WebSocket, Request
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -430,8 +430,14 @@ async def ws_endpoint(ws: WebSocket):
             elif msg["action"] == "update_settings" and current_crawler:
                 await current_crawler.update_settings(msg["data"])
 
+    except WebSocketDisconnect:
+        logger.warning("WebSocket disconnected; emergency crawler stop requested")
+        if current_crawler:
+            current_crawler.request_stop()
     except Exception as e:
         logger.error(f"WS error: {e}")
+        if current_crawler:
+            current_crawler.request_stop()
 
 
 @app.get("/export/json")
