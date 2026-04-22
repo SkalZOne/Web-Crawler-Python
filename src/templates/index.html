@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Playwright Site Crawler</title>
+    <style>
+      body {
+        font-family: Arial;
+        margin: 20px;
+      }
+      input,
+      select,
+      button {
+        margin: 5px;
+        padding: 5px;
+      }
+      #tree {
+        border: 1px solid #ccc;
+        padding: 10px;
+        height: 400px;
+        overflow: auto;
+      }
+      #log {
+        border: 1px solid #ccc;
+        padding: 10px;
+        height: 200px;
+        overflow: auto;
+        background: #f9f9f9;
+        white-space: pre-wrap;
+      }
+
+      /* Tree styles */
+      details {
+        margin-left: 0;
+      }
+      details summary {
+        cursor: pointer;
+        font-weight: bold;
+        position: relative;
+        padding-left: 20px;
+        list-style: none;
+      }
+      details summary::marker {
+        display: none;
+      } /* Убираем стандартную стрелку */
+      details summary::before {
+        content: "▶";
+        position: absolute;
+        left: 0;
+        transition: transform 0.2s;
+      }
+      details[open] > summary::before {
+        transform: rotate(90deg);
+      }
+      details summary:hover {
+        background: #f0f0f0;
+      }
+      .details-level-1 {
+        margin-left: 20px;
+      }
+      .details-level-2 {
+        margin-left: 40px;
+      }
+      .details-level-3 {
+        margin-left: 60px;
+      }
+      .details-level-4 {
+        margin-left: 80px;
+      }
+      /* и т.д. можно динамически через JS */
+    </style>
+  </head>
+  <body>
+    <div>
+      <label
+        >Ссылка:
+        <input
+          type="text"
+          id="start_url"
+          value="https://example.com"
+          size="50" /></label
+      ><br />
+      <label
+        >Кол-во процессов: <input type="number" id="workers" value="6" min="1" max="50"
+      /></label>
+      <label
+        >Максимальная глубина: <input type="number" id="max_depth" value="10" min="0"
+      /></label>
+      <label
+        >Кол-во страниц: <input type="number" id="max_pages" value="500" min="0"
+      /></label>
+      <label
+        >Таймаут (сек.): <input type="number" id="timeout" value="30" min="1"
+      /></label>
+      <label
+        >Задержка (сек.):
+        <input type="number" id="delay" value="0.0" step="0.1" min="0" /></label
+      ><br />
+      <label
+        >
+      <label
+        ><input type="checkbox" id="same_domain" checked /> Только этот домен (не будет переходить на ссылки других доменов)</label
+      >
+      <label
+        ><input type="checkbox" id="headless" checked /> Скрытый браузер (лучше не выключать)</label
+      ><br />
+      <button id="start_btn">▶ Начать</button>
+      <button id="stop_btn">■ Остановить</button>
+      <button id="export_btn">⬇ Скачать JSON</button>
+    </div>
+
+    <h2>Дерево ссылок</h2>
+    <div id="tree"></div>
+
+    <h2>Логи</h2>
+    <div id="log"></div>
+
+    <script>
+      let ws = null;
+      // Храним состояние раскрытия
+      let detailsState = new Map();
+      // Буфер логов для отправки пачками
+      let logBuffer = [];
+      let logTimer = null;
+
+      document.getElementById("export_btn").onclick = () => {
+        window.open("/export/json", "_blank");
+      };
+
+      function log(msg) {
+        logBuffer.push(msg);
+        if (!logTimer) {
+          logTimer = setTimeout(() => {
+            const l = document.getElementById("log");
+            l.textContent += logBuffer.join("\n") + "\n";
+            l.scrollTop = l.scrollHeight;
+            logBuffer = [];
+            logTimer = null;
+          }, 200);
+        }
+      }
+
+      // Рекурсивный рендер дерева с <details>
+      function renderTree(tree, container, visitedUrls = new Set()) {
+        function _render(node, parentEl, level = 0) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+
+          // Сама ссылка
+          const span = document.createElement("span");
+          span.textContent = node.url;
+          summary.appendChild(span);
+
+          // Кнопка "Открыть"
+          const openBtn = document.createElement("a");
+          openBtn.href = node.url;
+          openBtn.target = "_blank";
+          openBtn.textContent = ""; // убираем эмодзи
+          openBtn.style.position = "relative";
+
+          openBtn.style.fontWeight = "bold";
+          openBtn.style.color = visitedUrls.has(node.url) ? "green" : "blue";
+
+          // используем псевдоэлемент для иконки
+          openBtn.style.width = "1em";
+          openBtn.style.marginLeft = "10px";
+          openBtn.style.verticalAlign = "center";
+          openBtn.style.textDecoration = "none";
+          openBtn.style.fontSize = "12px";
+
+          openBtn.innerHTML = "Посетить";
+
+          // Обработка клика: откроет ссылку и перекрасит кнопку
+          openBtn.addEventListener("click", (e) => {
+            e.stopPropagation(); // чтобы не срабатывал click на summary
+            visitedUrls.add(node.url);
+            openBtn.style.color = "green";
+            // открываем в новой вкладке
+            window.open(node.url, "_blank");
+          });
+
+          summary.appendChild(openBtn);
+          details.appendChild(summary);
+
+          details.style.marginLeft = level * 10 + "px";
+
+          // Восстанавливаем состояние раскрытия
+          if (detailsState.has(node.url)) details.open = detailsState.get(node.url);
+
+          // Сохраняем состояние при клике на summary
+          summary.addEventListener("click", () => {
+            detailsState.set(node.url, details.open);
+          });
+
+          parentEl.appendChild(details);
+
+          if (node.children && node.children.length > 0) {
+            node.children.forEach((ch) => _render(ch, details, level + 1));
+          }
+        }
+
+        container.innerHTML = "";
+        _render(tree, container, 0);
+      }
+
+      // buildTree без изменений
+      function buildTree(urls, base_url) {
+        if (!urls || urls.length === 0) return { url: base_url, children: [] };
+        function path_depth(u) {
+          return u.split("/").filter(Boolean).length;
+        }
+        const unique = [...new Set(urls.map((u) => u.replace(/\/$/, "")))].sort(
+          (a, b) => path_depth(a) - path_depth(b)
+        );
+        const root = { url: new URL(base_url).origin, children: [] };
+        function find_or_create(children, url) {
+          let n = children.find((x) => x.url === url);
+          if (!n) {
+            n = { url: url, children: [] };
+            children.push(n);
+          }
+          return n;
+        }
+        unique.forEach((u) => {
+          const p = new URL(u, base_url);
+          const segs = p.pathname.split("/").filter(Boolean);
+          let curr = root.children;
+          let prefix = p.origin;
+          if (segs.length === 0) {
+            find_or_create(root.children, p.origin);
+            return;
+          }
+          segs.forEach((seg) => {
+            prefix += "/" + seg;
+            let node = find_or_create(curr, prefix);
+            curr = node.children;
+          });
+        });
+        return root;
+      }
+
+      // WebSocket
+      document.getElementById("start_btn").onclick = () => {
+        if (ws) ws.close();
+        ws = new WebSocket(`ws://${window.location.host}/ws`);
+
+        ws.onopen = () => {
+          log("WebSocket connected.");
+          ws.send(
+            JSON.stringify({
+              action: "start",
+              data: {
+                start_url: document.getElementById("start_url").value,
+                max_workers: parseInt(document.getElementById("workers").value),
+                max_depth: parseInt(document.getElementById("max_depth").value),
+                max_pages: parseInt(document.getElementById("max_pages").value),
+                timeout: parseInt(document.getElementById("timeout").value),
+                delay: parseFloat(document.getElementById("delay").value),
+                same_domain_only:
+                  document.getElementById("same_domain").checked,
+                headless: document.getElementById("headless").checked,
+              },
+            })
+          );
+        };
+
+        // Принимаем сообщения с сервера
+        ws.onmessage = (e) => {
+          const msg = JSON.parse(e.data);
+
+          if (msg.type === "progress") {
+            log("Processed: " + msg.url);
+            if (msg.flat_urls && msg.flat_urls.length) {
+              const tree = buildTree(msg.flat_urls, msg.flat_urls[0] || "");
+              renderTree(tree, document.getElementById("tree"), new Set(msg.flat_urls));
+            }
+          } else if (msg.type === "done") {
+            log("Finished crawling.");
+            if (msg.flat_urls && msg.flat_urls.length) {
+              const tree = buildTree(msg.flat_urls, msg.flat_urls[0] || "");
+              renderTree(tree, document.getElementById("tree"));
+            }
+          }
+        };
+
+        ws.onclose = () => log("WebSocket disconnected.");
+        log("Crawling started...");
+      };
+
+      // Stop кнопка
+      document.getElementById("stop_btn").onclick = () => {
+        if (ws) ws.send(JSON.stringify({ action: "stop" }));
+        log("Stop requested.");
+      };
+    </script>
+  </body>
+</html>
