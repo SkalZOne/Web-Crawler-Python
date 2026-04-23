@@ -45,6 +45,22 @@ def strip_www(netloc: str) -> str:
     return netloc[4:] if netloc.startswith("www.") else netloc
 
 
+def is_within_start_scope(url: str, start_url: str) -> bool:
+    candidate = urlparse(url)
+    start = urlparse(start_url)
+
+    if strip_www(candidate.netloc) != strip_www(start.netloc):
+        return False
+
+    start_path = re.sub(r"/+", "/", start.path or "/").rstrip("/") or "/"
+    candidate_path = re.sub(r"/+", "/", candidate.path or "/").rstrip("/") or "/"
+
+    if start_path == "/":
+        return True
+
+    return candidate_path == start_path or candidate_path.startswith(start_path + "/")
+
+
 def path_depth(u: str) -> int:
     return len([s for s in urlparse(u).path.split("/") if s])
 
@@ -244,6 +260,8 @@ class PWAsyncCrawler:
                     return False
                 parsed = urlparse(url)
                 if parsed.scheme not in ("http", "https"):
+                    return False
+                if not is_within_start_scope(url, start_norm):
                     return False
                 if self.same_domain_only and strip_www(parsed.netloc) != start_domain:
                     return False
